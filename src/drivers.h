@@ -17,6 +17,7 @@ typedef enum {
 	DRIVER_TYPE_LIGHT,
 	DRIVER_TYPE_COMPASS,
 	DRIVER_TYPE_PROXIMITY,
+        DRIVER_TYPE_HINGE,
 } DriverType;
 
 typedef enum {
@@ -46,6 +47,12 @@ typedef struct {
 typedef struct {
 	ProximityNear is_near;
 } ProximityReadings;
+
+typedef struct {
+        gdouble hinge_angle;
+        gdouble screen_angle;
+        gdouble keyboard_angle;
+} HingeReadings;
 
 typedef void (*ReadingsUpdateFunc) (SensorDevice *sensor_device,
 				    gpointer      readings,
@@ -158,6 +165,7 @@ extern SensorDriver iio_poll_light;
 extern SensorDriver hwmon_light;
 extern SensorDriver iio_buffer_light;
 extern SensorDriver iio_buffer_compass;
+extern SensorDriver iio_buffer_hinge;
 extern SensorDriver iio_poll_proximity;
 extern SensorDriver input_proximity;
 

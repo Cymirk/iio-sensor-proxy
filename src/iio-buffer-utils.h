@@ -47,3 +47,4 @@ BufferDrvData *buffer_drv_data_new     (GUdevDevice *device);
 void     disable_ring_buffer           (BufferDrvData *data);
 gboolean enable_ring_buffer            (BufferDrvData *data);
 gboolean is_buffer_usable              (char *path);
+gboolean buffer_drv_data_has_channel_label (BufferDrvData *data, const char *label);

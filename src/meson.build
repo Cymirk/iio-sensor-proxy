@@ -34,6 +34,7 @@ sources = [
   'drv-hwmon-light.c',
   'drv-iio-buffer-light.c',
   'drv-iio-buffer-compass.c',
+  'drv-iio-buffer-hinge.c',
   'drv-iio-poll-proximity.c',
   'drv-input-proximity.c',
   'iio-buffer-utils.c',

@@ -26,6 +26,7 @@ import gi
 import tempfile
 import psutil
 import subprocess
+import struct
 import unittest
 import locale
 import time
@@ -594,6 +595,63 @@ class Tests(dbusmock.DBusTestCase):
         self.assertEqual(self.get_dbus_property('AccelerometerOrientation'), 'normal')
         os.remove(mock_dev_data)
 
+        self.stop_daemon()
+
+    def test_iio_buffer_hinge(self):
+        """iio buffer hinge"""
+        mock_dev_data = self.testbed.get_root_dir() + '/iio-dev-data.bin'
+        hinge = self.testbed.add_device('iio', 'iio-buffer-hinge2', None,
+            ['name', 'hinge',
+             'buffer/enable', '0',
+             'trigger/current_trigger', '',
+             'in_angl_scale', '0.017453293',
+             'in_angl0_label', 'hinge',
+             'in_angl1_label', 'screen',
+             'in_angl2_label', 'keyboard',
+             'scan_elements/in_angl0_en', '0',
+             'scan_elements/in_angl0_index', '0',
+             'scan_elements/in_angl0_type', 'le:s16/32>>0',
+             'scan_elements/in_angl1_en', '0',
+             'scan_elements/in_angl1_index', '1',
+             'scan_elements/in_angl1_type', 'le:s16/32>>0',
+             'scan_elements/in_angl2_en', '0',
+             'scan_elements/in_angl2_index', '2',
+             'scan_elements/in_angl2_type', 'le:s16/32>>0',
+             'scan_elements/in_timestamp_en', '1',
+             'scan_elements/in_timestamp_index', '3',
+             'scan_elements/in_timestamp_type', 'le:s64/64>>0'],
+            ['NAME', '"IIO Hinge Sensor"',
+             'DEVNAME', '/dev/iio-buffer-hinge-test',
+             'IIO_SENSOR_PROXY_TYPE', 'iio-buffer-hinge']
+        )
+        trigger = self.testbed.add_device('iio', 'trigger2', None,
+            ['name', 'hinge-dev2'],
+            []
+        )
+
+        data = struct.pack('<iii4xQ', 90, 115, 360, 0)
+        with open(mock_dev_data, 'wb') as mock_file:
+            mock_file.write(data)
+
+        self.start_daemon()
+
+        self.assertEqual(self.get_dbus_property('HasHinge'), True)
+        self.assertEqual(self.get_dbus_property('HingeAngle'), -1.0)
+        self.assertEqual(self.get_dbus_property('ScreenAngle'), -1.0)
+        self.assertEqual(self.get_dbus_property('KeyboardAngle'), -1.0)
+        self.assertEqual(self.read_sysfs_attr(hinge, 'buffer/enable'), b'0')
+
+        self.proxy.ClaimHinge()
+        time.sleep(1)
+
+        self.assertAlmostEqual(self.get_dbus_property('HingeAngle'), 90 * 0.017453293, delta=1e-6)
+        self.assertAlmostEqual(self.get_dbus_property('ScreenAngle'), 115 * 0.017453293, delta=1e-6)
+        self.assertAlmostEqual(self.get_dbus_property('KeyboardAngle'), 360 * 0.017453293, delta=1e-6)
+
+        self.proxy.ReleaseHinge()
+        self.assertEqual(self.read_sysfs_attr(hinge, 'buffer/enable'), b'0')
+
+        os.remove(mock_dev_data)
         self.stop_daemon()
 
     def test_driver_buffer_without_trigger(self):

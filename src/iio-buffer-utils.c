@@ -43,6 +43,7 @@
 struct iio_channel_info {
 	char *name;
 	char *generic_name;
+        char *label;
 	float scale;
 	float offset;
 	unsigned index;
@@ -61,6 +62,17 @@ iioutils_break_up_name (const char *name)
 {
 	g_auto(GStrv) items = NULL;
 	guint i;
+	gsize name_len, generic_len;
+
+	name_len = strlen (name);
+	generic_len = name_len;
+
+	while (generic_len > 0 &&
+	       g_ascii_isdigit (name[generic_len - 1]))
+	        generic_len--;
+
+	if (generic_len < name_len)
+	        return g_strndup (name, generic_len);
 
 	items = g_strsplit (name, "_", -1);
 	for (i = 0; items[i] != NULL; i++) {
@@ -205,6 +217,7 @@ channel_info_free (iio_channel_info *ci)
 {
 	g_free (ci->name);
 	g_free (ci->generic_name);
+        g_free (ci->label);
 	g_free (ci);
 }
 
@@ -250,6 +263,9 @@ build_channel_array (const char        *device_dir,
 			g_autoptr(FILE) sysfsfp = NULL;
 			g_autofree char *filename = NULL;
 			g_autofree char *index_name = NULL;
+                        g_autofree char *label_filename = NULL;
+                        g_autofree char *label_path = NULL;
+                        g_autofree char *label_contents = NULL;
 			g_autoptr(iio_channel_info) current = NULL;
 
 			filename = g_build_filename (scan_el_dir, name, NULL);
@@ -270,6 +286,13 @@ build_channel_array (const char        *device_dir,
 			current->offset = 0;
 			current->name = g_strndup (name, strlen(name) - strlen("_en"));
 			current->generic_name = iioutils_break_up_name (current->name);
+                        label_filename = g_strdup_printf ("%s_label", current->name);
+                        label_path = g_build_filename (device_dir, label_filename, NULL);
+                        if (g_file_get_contents (label_path, &label_contents, NULL, NULL)) {
+                                g_strstrip (label_contents);
+                                if (*label_contents != '\0')
+                                        current->label = g_steal_pointer (&label_contents);
+                        }
 			if (g_strcmp0(current->generic_name, "in_rot_from_north_magnetic_tilt") == 0) {
 				current->generic_name = g_strdup ("in_rot");
 			}
@@ -523,7 +546,8 @@ process_scan_1 (char              *data,
 	for (k = 0; k < buffer_data->channels_count; k++) {
 		struct iio_channel_info *info = buffer_data->channels[k];
 
-		if (strcmp (info->name, ch_name) != 0)
+		if (g_strcmp0 (info->name, ch_name) != 0 &&
+		    g_strcmp0 (info->label, ch_name) != 0)
 			continue;
 
 		g_debug ("process_scan_1: channel_index: %d, chan_name: %s, channel_data_index: %d location: %d bytes: %d is_signed: %d be: %d shift: %d bits_used: %d",
@@ -949,4 +973,22 @@ iio_sensor_data_free (IIOSensorData *data)
 		return;
 	g_free (data->data);
 	g_free (data);
+}
+
+
+gboolean
+buffer_drv_data_has_channel_label (BufferDrvData *data,
+                                   const char    *label)
+{
+        int i;
+
+        g_return_val_if_fail (data != NULL, FALSE);
+        g_return_val_if_fail (label != NULL && *label != '\0', FALSE);
+
+        for (i = 0; i < data->channels_count; i++) {
+                if (g_strcmp0 (data->channels[i]->label, label) == 0)
+                        return TRUE;
+        }
+
+        return FALSE;
 }

@@ -23,6 +23,37 @@
     <property name="HasAccelerometer" type="b" access="read"/>
 
     <!--
+        HasHinge:
+
+        Whether a supported hinge angle sensor is present on the system.
+    -->
+    <property name="HasHinge" type="b" access="read"/>
+
+    <!--
+        HingeAngle:
+
+        The reported hinge angle in radians. A value of -1.0 indicates
+        that no valid reading is available.
+    -->
+    <property name="HingeAngle" type="d" access="read"/>
+
+    <!--
+        ScreenAngle:
+
+        The reported screen angle in radians. A value of -1.0 indicates
+        that no valid reading is available.
+    -->
+    <property name="ScreenAngle" type="d" access="read"/>
+
+    <!--
+        KeyboardAngle:
+
+        The reported keyboard angle in radians. A value of -1.0 indicates
+        that no valid reading is available.
+    -->
+    <property name="KeyboardAngle" type="d" access="read"/>
+
+    <!--
         AccelerometerOrientation:
 
         The detected orientation of the tablet or laptop.
@@ -216,6 +247,25 @@
         calling net.hadess.SensorProxy.ReleaseProximity(), crashes or the sensor disappears.
     -->
     <method name="ReleaseProximity"/>
+
+    <!--
+        ClaimHinge:
+
+        To start receiving hinge angle updates, the application must call
+        this method. It can do so whether a hinge sensor is available or
+        not; updates will be sent when such a sensor appears.
+
+    -->
+    <method name="ClaimHinge"/>
+
+    <!--
+        ReleaseHinge:
+
+        This should be called as soon as hinge readings are no longer
+        required. This prevents the sensor proxy from polling the device,
+        reducing unnecessary wake-ups and battery usage.
+    -->
+    <method name="ReleaseHinge"/>
 
   </interface>
 

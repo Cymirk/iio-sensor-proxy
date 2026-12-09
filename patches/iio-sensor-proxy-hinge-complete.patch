@@ -1,0 +1,792 @@
+diff -ruN original/data/80-iio-sensor-proxy.rules modified/data/80-iio-sensor-proxy.rules
+--- original/data/80-iio-sensor-proxy.rules	2026-03-02 11:19:51.000000000 -0800
++++ modified/data/80-iio-sensor-proxy.rules	2026-12-08 20:46:07.000000000 -0800
+@@ -8,6 +8,7 @@
+ SUBSYSTEM=="iio", TEST=="in_accel_x_raw", TEST=="in_accel_y_raw", TEST=="in_accel_z_raw", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-poll-accel"
+ SUBSYSTEM=="iio", TEST=="scan_elements/in_accel_x_en", TEST=="scan_elements/in_accel_y_en", TEST=="scan_elements/in_accel_z_en", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-buffer-accel"
+ SUBSYSTEM=="iio", TEST=="scan_elements/in_rot_from_north_magnetic_tilt_comp_en", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-buffer-compass"
++SUBSYSTEM=="iio", ATTR{name}=="hinge", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-buffer-hinge"
+ SUBSYSTEM=="iio", TEST=="in_illuminance_input", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-poll-als"
+ SUBSYSTEM=="iio", TEST=="in_illuminance0_input", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-poll-als"
+ SUBSYSTEM=="iio", TEST=="in_illuminance_clear_raw", ENV{IIO_SENSOR_PROXY_TYPE}+="iio-poll-als"
+diff -ruN original/src/drivers.h modified/src/drivers.h
+--- original/src/drivers.h	2026-03-02 11:19:51.000000000 -0800
++++ modified/src/drivers.h	2026-12-08 20:54:23.000000000 -0800
+@@ -17,6 +17,7 @@
+ 	DRIVER_TYPE_LIGHT,
+ 	DRIVER_TYPE_COMPASS,
+ 	DRIVER_TYPE_PROXIMITY,
++        DRIVER_TYPE_HINGE,
+ } DriverType;
+ 
+ typedef enum {
+@@ -47,6 +48,12 @@
+ 	ProximityNear is_near;
+ } ProximityReadings;
+ 
++typedef struct {
++        gdouble hinge_angle;
++        gdouble screen_angle;
++        gdouble keyboard_angle;
++} HingeReadings;
++
+ typedef void (*ReadingsUpdateFunc) (SensorDevice *sensor_device,
+ 				    gpointer      readings,
+ 				    gpointer      user_data);
+@@ -158,6 +165,7 @@
+ extern SensorDriver hwmon_light;
+ extern SensorDriver iio_buffer_light;
+ extern SensorDriver iio_buffer_compass;
++extern SensorDriver iio_buffer_hinge;
+ extern SensorDriver iio_poll_proximity;
+ extern SensorDriver input_proximity;
+ 
+diff -ruN original/src/drv-iio-buffer-hinge.c modified/src/drv-iio-buffer-hinge.c
+--- original/src/drv-iio-buffer-hinge.c	1969-12-31 16:00:00.000000000 -0800
++++ modified/src/drv-iio-buffer-hinge.c	2026-12-08 22:28:01.000000000 -0800
+@@ -0,0 +1,256 @@
++/*
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3 as published by
++ * the Free Software Foundation.
++ */
++
++#include "drivers.h"
++#include "iio-buffer-utils.h"
++#include "utils.h"
++
++#include <fcntl.h>
++#include <unistd.h>
++#include <errno.h>
++
++typedef struct {
++        guint          timeout_id;
++        char          *dev_path;
++        BufferDrvData *buffer_data;
++} DrvData;
++
++static int
++process_scan (IIOSensorData  data,
++              SensorDevice  *sensor_device)
++{
++        DrvData *drv_data = sensor_device->priv;
++        int i;
++        int raw_hinge = 0;
++        int raw_screen = 0;
++        int raw_keyboard = 0;
++        gdouble hinge_scale = 1.0;
++        gdouble screen_scale = 1.0;
++        gdouble keyboard_scale = 1.0;
++        gboolean present_hinge;
++        gboolean present_screen;
++        gboolean present_keyboard;
++        HingeReadings readings;
++        char *scan;
++
++        if (data.read_size < 0) {
++                g_warning ("Couldn't read from device '%s': %s",
++                           sensor_device->name, g_strerror (errno));
++                return 0;
++        }
++
++        if (drv_data->buffer_data->scan_size <= 0)
++                return 0;
++
++        /* Process the most recent complete scan. */
++        i = (data.read_size / drv_data->buffer_data->scan_size) - 1;
++        if (i < 0) {
++                g_debug ("Not enough data to read from '%s' (read_size: %d scan_size: %d)",
++                         sensor_device->name,
++                         (int) data.read_size,
++                         drv_data->buffer_data->scan_size);
++                return 0;
++        }
++
++        scan = data.data + drv_data->buffer_data->scan_size * i;
++
++        process_scan_1 (scan, drv_data->buffer_data,
++                        "hinge", &raw_hinge,
++                        &hinge_scale, &present_hinge);
++
++        process_scan_1 (scan, drv_data->buffer_data,
++                        "screen", &raw_screen,
++                        &screen_scale, &present_screen);
++
++        process_scan_1 (scan, drv_data->buffer_data,
++                        "keyboard", &raw_keyboard,
++                        &keyboard_scale, &present_keyboard);
++
++        if (!present_hinge || !present_screen || !present_keyboard) {
++                g_warning ("Missing required hinge angle channel on '%s'",
++                           sensor_device->name);
++                return 0;
++        }
++
++        readings.hinge_angle = raw_hinge * hinge_scale;
++        readings.screen_angle = raw_screen * screen_scale;
++        readings.keyboard_angle = raw_keyboard * keyboard_scale;
++
++        g_debug ("Hinge angles from IIO on '%s': hinge=%f screen=%f keyboard=%f radians",
++                 sensor_device->name,
++                 readings.hinge_angle,
++                 readings.screen_angle,
++                 readings.keyboard_angle);
++
++        sensor_device->callback_func (sensor_device,
++                                      (gpointer) &readings,
++                                      sensor_device->user_data);
++
++        return 1;
++}
++
++static void
++prepare_output (SensorDevice *sensor_device)
++{
++        DrvData *drv_data = sensor_device->priv;
++        g_autoptr(IIOSensorData) data = NULL;
++        g_auto(IioFd) fp = -1;
++        int buf_len = 127;
++
++        data = iio_sensor_data_new (drv_data->buffer_data->scan_size * buf_len);
++        if (!data)
++                return;
++
++        fp = open (drv_data->dev_path, O_RDONLY | O_NONBLOCK);
++        if (fp == -1) {
++                g_warning ("Failed to open '%s' at %s: %s",
++                           sensor_device->name,
++                           drv_data->dev_path,
++                           g_strerror (errno));
++                return;
++        }
++
++        data->read_size = read (fp, data->data,
++                                buf_len * drv_data->buffer_data->scan_size);
++
++        if (data->read_size == -1 &&
++            (errno == EAGAIN || errno == EWOULDBLOCK)) {
++                g_debug ("No new data available on '%s'", sensor_device->name);
++                return;
++        }
++
++        process_scan (*data, sensor_device);
++}
++
++static gboolean
++read_hinge (gpointer user_data)
++{
++        prepare_output (user_data);
++        return G_SOURCE_CONTINUE;
++}
++
++static void
++iio_buffer_hinge_set_polling (SensorDevice *sensor_device,
++                              gboolean      state)
++{
++        DrvData *drv_data = sensor_device->priv;
++
++        if (drv_data->timeout_id > 0 && state)
++                return;
++
++        if (drv_data->timeout_id == 0 && !state)
++                return;
++
++        if (drv_data->timeout_id > 0) {
++                g_source_remove (drv_data->timeout_id);
++                drv_data->timeout_id = 0;
++                disable_ring_buffer (drv_data->buffer_data);
++        }
++
++        if (state) {
++                if (!enable_ring_buffer (drv_data->buffer_data))
++                        return;
++
++                drv_data->timeout_id =
++                        g_timeout_add (100, read_hinge, sensor_device);
++
++                g_source_set_name_by_id (drv_data->timeout_id,
++                                         "[iio_buffer_hinge] read_hinge");
++
++                read_hinge (sensor_device);
++        }
++}
++
++static SensorDevice *
++iio_buffer_hinge_open (GUdevDevice *device)
++{
++        SensorDevice *sensor_device;
++        DrvData *drv_data;
++        BufferDrvData *buffer_data;
++        char *dev_path;
++
++        buffer_data = buffer_drv_data_new (device);
++        if (!buffer_data)
++                return NULL;
++
++        /* Keep the buffer disabled until an application claims the sensor. */
++        disable_ring_buffer (buffer_data);
++
++        /* Require all three labelled angle channels. */
++        if (!buffer_drv_data_has_channel_label (buffer_data, "hinge") ||
++            !buffer_drv_data_has_channel_label (buffer_data, "screen") ||
++            !buffer_drv_data_has_channel_label (buffer_data, "keyboard")) {
++                g_debug ("IIO device '%s' does not expose all required hinge channels",
++                         g_udev_device_get_sysfs_path (device));
++                buffer_drv_data_free (buffer_data);
++                return NULL;
++        }
++
++        dev_path = get_device_file (device);
++        if (!dev_path) {
++                buffer_drv_data_free (buffer_data);
++                return NULL;
++        }
++
++        sensor_device = g_new0 (SensorDevice, 1);
++        drv_data = g_new0 (DrvData, 1);
++
++        sensor_device->name = g_strdup (g_udev_device_get_property (device, "NAME"));
++        if (!sensor_device->name)
++                sensor_device->name = g_strdup (g_udev_device_get_name (device));
++
++        sensor_device->priv = drv_data;
++        drv_data->buffer_data = buffer_data;
++        drv_data->dev_path = dev_path;
++
++        return sensor_device;
++}
++
++static void
++iio_buffer_hinge_close (SensorDevice *sensor_device)
++{
++        DrvData *drv_data = sensor_device->priv;
++
++        if (drv_data->timeout_id > 0) {
++                g_source_remove (drv_data->timeout_id);
++                drv_data->timeout_id = 0;
++        }
++
++        g_clear_pointer (&drv_data->buffer_data, buffer_drv_data_free);
++        g_clear_pointer (&drv_data->dev_path, g_free);
++        g_clear_pointer (&sensor_device->priv, g_free);
++        g_free (sensor_device);
++}
++
++static gboolean
++iio_buffer_hinge_discover (GUdevDevice *device)
++{
++        SensorDevice *sensor_device;
++
++        if (!drv_check_udev_sensor_type (device, "iio-buffer-hinge", NULL))
++                return FALSE;
++
++        sensor_device = iio_buffer_hinge_open (device);
++        if (!sensor_device)
++                return FALSE;
++
++        iio_buffer_hinge_close (sensor_device);
++
++        g_debug ("Found IIO buffer hinge at %s",
++                 g_udev_device_get_sysfs_path (device));
++
++        return TRUE;
++}
++
++SensorDriver iio_buffer_hinge = {
++        .driver_name = "IIO Buffer Hinge",
++        .type = DRIVER_TYPE_HINGE,
++
++        .discover = iio_buffer_hinge_discover,
++        .open = iio_buffer_hinge_open,
++        .set_polling = iio_buffer_hinge_set_polling,
++        .close = iio_buffer_hinge_close,
++};
+diff -ruN original/src/iio-buffer-utils.c modified/src/iio-buffer-utils.c
+--- original/src/iio-buffer-utils.c	2026-03-02 11:19:51.000000000 -0800
++++ modified/src/iio-buffer-utils.c	2026-12-08 21:06:48.000000000 -0800
+@@ -43,6 +43,7 @@
+ struct iio_channel_info {
+ 	char *name;
+ 	char *generic_name;
++        char *label;
+ 	float scale;
+ 	float offset;
+ 	unsigned index;
+@@ -61,6 +62,17 @@
+ {
+ 	g_auto(GStrv) items = NULL;
+ 	guint i;
++	gsize name_len, generic_len;
++
++	name_len = strlen (name);
++	generic_len = name_len;
++
++	while (generic_len > 0 &&
++	       g_ascii_isdigit (name[generic_len - 1]))
++	        generic_len--;
++
++	if (generic_len < name_len)
++	        return g_strndup (name, generic_len);
+ 
+ 	items = g_strsplit (name, "_", -1);
+ 	for (i = 0; items[i] != NULL; i++) {
+@@ -205,6 +217,7 @@
+ {
+ 	g_free (ci->name);
+ 	g_free (ci->generic_name);
++        g_free (ci->label);
+ 	g_free (ci);
+ }
+ 
+@@ -250,6 +263,9 @@
+ 			g_autoptr(FILE) sysfsfp = NULL;
+ 			g_autofree char *filename = NULL;
+ 			g_autofree char *index_name = NULL;
++                        g_autofree char *label_filename = NULL;
++                        g_autofree char *label_path = NULL;
++                        g_autofree char *label_contents = NULL;
+ 			g_autoptr(iio_channel_info) current = NULL;
+ 
+ 			filename = g_build_filename (scan_el_dir, name, NULL);
+@@ -270,6 +286,13 @@
+ 			current->offset = 0;
+ 			current->name = g_strndup (name, strlen(name) - strlen("_en"));
+ 			current->generic_name = iioutils_break_up_name (current->name);
++                        label_filename = g_strdup_printf ("%s_label", current->name);
++                        label_path = g_build_filename (device_dir, label_filename, NULL);
++                        if (g_file_get_contents (label_path, &label_contents, NULL, NULL)) {
++                                g_strstrip (label_contents);
++                                if (*label_contents != '\0')
++                                        current->label = g_steal_pointer (&label_contents);
++                        }
+ 			if (g_strcmp0(current->generic_name, "in_rot_from_north_magnetic_tilt") == 0) {
+ 				current->generic_name = g_strdup ("in_rot");
+ 			}
+@@ -523,7 +546,8 @@
+ 	for (k = 0; k < buffer_data->channels_count; k++) {
+ 		struct iio_channel_info *info = buffer_data->channels[k];
+ 
+-		if (strcmp (info->name, ch_name) != 0)
++		if (g_strcmp0 (info->name, ch_name) != 0 &&
++		    g_strcmp0 (info->label, ch_name) != 0)
+ 			continue;
+ 
+ 		g_debug ("process_scan_1: channel_index: %d, chan_name: %s, channel_data_index: %d location: %d bytes: %d is_signed: %d be: %d shift: %d bits_used: %d",
+@@ -950,3 +974,21 @@
+ 	g_free (data->data);
+ 	g_free (data);
+ }
++
++
++gboolean
++buffer_drv_data_has_channel_label (BufferDrvData *data,
++                                   const char    *label)
++{
++        int i;
++
++        g_return_val_if_fail (data != NULL, FALSE);
++        g_return_val_if_fail (label != NULL && *label != '\0', FALSE);
++
++        for (i = 0; i < data->channels_count; i++) {
++                if (g_strcmp0 (data->channels[i]->label, label) == 0)
++                        return TRUE;
++        }
++
++        return FALSE;
++}
+diff -ruN original/src/iio-buffer-utils.h modified/src/iio-buffer-utils.h
+--- original/src/iio-buffer-utils.h	2026-03-02 11:19:51.000000000 -0800
++++ modified/src/iio-buffer-utils.h	2026-12-08 20:48:19.000000000 -0800
+@@ -47,3 +47,4 @@
+ void     disable_ring_buffer           (BufferDrvData *data);
+ gboolean enable_ring_buffer            (BufferDrvData *data);
+ gboolean is_buffer_usable              (char *path);
++gboolean buffer_drv_data_has_channel_label (BufferDrvData *data, const char *label);
+diff -ruN original/src/iio-sensor-proxy.c modified/src/iio-sensor-proxy.c
+--- original/src/iio-sensor-proxy.c	2026-03-02 11:19:51.000000000 -0800
++++ modified/src/iio-sensor-proxy.c	2026-12-08 21:30:52.000000000 -0800
+@@ -32,7 +32,7 @@
+ #define SENSOR_PROXY_IFACE_NAME         SENSOR_PROXY_DBUS_NAME
+ #define SENSOR_PROXY_COMPASS_IFACE_NAME SENSOR_PROXY_DBUS_NAME ".Compass"
+ 
+-#define NUM_SENSOR_TYPES DRIVER_TYPE_PROXIMITY + 1
++#define NUM_SENSOR_TYPES DRIVER_TYPE_HINGE + 1
+ 
+ typedef struct {
+ 	GMainLoop *loop;
+@@ -65,6 +65,10 @@
+ 
+ 	/* Proximity */
+ 	gboolean previous_prox_near;
++        gdouble previous_hinge_angle;
++        gdouble previous_screen_angle;
++        gdouble previous_keyboard_angle;
++        gboolean hinge_readings_valid;
+ } SensorData;
+ 
+ static const SensorDriver * const drivers[] = {
+@@ -77,6 +81,7 @@
+ 	&fake_compass,
+ 	&fake_light,
+ 	&iio_buffer_compass,
++          &iio_buffer_hinge,
+ 	&iio_poll_proximity,
+ 	&input_proximity,
+ #ifdef HAS_LIBSSC
+@@ -101,6 +106,8 @@
+ 		return "compass";
+ 	case DRIVER_TYPE_PROXIMITY:
+ 		return "proximity";
++        case DRIVER_TYPE_HINGE:
++                return "hinge";
+ 	default:
+ 		g_assert_not_reached ();
+ 	}
+@@ -163,8 +170,9 @@
+ 		if (driver_type_exists (data, DRIVER_TYPE_ACCEL) &&
+ 		    driver_type_exists (data, DRIVER_TYPE_LIGHT) &&
+ 		    driver_type_exists (data, DRIVER_TYPE_PROXIMITY) &&
+-		    driver_type_exists (data, DRIVER_TYPE_COMPASS))
+-			break;
++		    driver_type_exists (data, DRIVER_TYPE_COMPASS) &&
++		    driver_type_exists (data, DRIVER_TYPE_HINGE))
++		        break;
+ 	}
+ 
+ 	g_list_free_full (devices, g_object_unref);
+@@ -198,6 +206,10 @@
+ 	PROP_HAS_PROXIMITY              = 1 << 6,
+ 	PROP_PROXIMITY_NEAR             = 1 << 7,
+ 	PROP_ACCELEROMETER_TILT         = 1 << 8,
++        PROP_HAS_HINGE            = 1 << 9,
++        PROP_HINGE_ANGLE          = 1 << 10,
++        PROP_SCREEN_ANGLE         = 1 << 11,
++        PROP_KEYBOARD_ANGLE       = 1 << 12,
+ } PropertiesMask;
+ 
+ #define PROP_ALL (PROP_HAS_ACCELEROMETER | \
+@@ -206,7 +218,11 @@
+                   PROP_LIGHT_LEVEL | \
+                   PROP_HAS_PROXIMITY | \
+ 		  PROP_PROXIMITY_NEAR | \
+-                  PROP_ACCELEROMETER_TILT)
++                  PROP_ACCELEROMETER_TILT | \
++                  PROP_HAS_HINGE | \
++                  PROP_HINGE_ANGLE | \
++                  PROP_SCREEN_ANGLE | \
++                  PROP_KEYBOARD_ANGLE)
+ #define PROP_ALL_COMPASS (PROP_HAS_COMPASS | \
+ 			  PROP_COMPASS_HEADING)
+ 
+@@ -227,6 +243,11 @@
+ 	case DRIVER_TYPE_PROXIMITY:
+ 		return PROP_HAS_PROXIMITY |
+ 			PROP_PROXIMITY_NEAR;
++        case DRIVER_TYPE_HINGE:
++                return PROP_HAS_HINGE |
++                        PROP_HINGE_ANGLE |
++                        PROP_SCREEN_ANGLE |
++                        PROP_KEYBOARD_ANGLE;
+ 	default:
+ 		g_assert_not_reached ();
+ 	}
+@@ -324,7 +345,43 @@
+ 				       g_variant_new_boolean (data->previous_prox_near));
+ 	}
+ 
+-	props_changed = g_variant_new ("(s@a{sv}@as)", (mask & PROP_ALL) ? SENSOR_PROXY_IFACE_NAME : SENSOR_PROXY_COMPASS_IFACE_NAME,
++	        if (mask & PROP_HAS_HINGE) {
++                gboolean has_hinge;
++
++                has_hinge = driver_type_exists (data, DRIVER_TYPE_HINGE);
++                g_variant_builder_add (&props_builder, "{sv}", "HasHinge",
++                                       g_variant_new_boolean (has_hinge));
++
++                mask |= PROP_HINGE_ANGLE |
++                        PROP_SCREEN_ANGLE |
++                        PROP_KEYBOARD_ANGLE;
++
++                if (!has_hinge)
++                        data->hinge_readings_valid = FALSE;
++
++                if (!data->hinge_readings_valid) {
++                        data->previous_hinge_angle = -1.0;
++                        data->previous_screen_angle = -1.0;
++                        data->previous_keyboard_angle = -1.0;
++                }
++        }
++
++        if (mask & PROP_HINGE_ANGLE) {
++                g_variant_builder_add (&props_builder, "{sv}", "HingeAngle",
++                                       g_variant_new_double (data->previous_hinge_angle));
++        }
++
++        if (mask & PROP_SCREEN_ANGLE) {
++                g_variant_builder_add (&props_builder, "{sv}", "ScreenAngle",
++                                       g_variant_new_double (data->previous_screen_angle));
++        }
++
++        if (mask & PROP_KEYBOARD_ANGLE) {
++                g_variant_builder_add (&props_builder, "{sv}", "KeyboardAngle",
++                                       g_variant_new_double (data->previous_keyboard_angle));
++        }
++
++        props_changed = g_variant_new ("(s@a{sv}@as)", (mask & PROP_ALL) ? SENSOR_PROXY_IFACE_NAME : SENSOR_PROXY_COMPASS_IFACE_NAME,
+ 				       g_variant_builder_end (&props_builder),
+ 				       g_variant_new_strv (NULL, 0));
+ 
+@@ -385,6 +442,8 @@
+ 		send_dbus_event (data, PROP_HAS_PROXIMITY);
+ 	else if (driver_type == DRIVER_TYPE_COMPASS)
+ 		send_dbus_event (data, PROP_HAS_COMPASS);
++        else if (driver_type == DRIVER_TYPE_HINGE)
++                send_dbus_event (data, PROP_HAS_HINGE);
+ 	else
+ 		g_assert_not_reached ();
+ }
+@@ -577,6 +636,9 @@
+ 	else if (g_strcmp0 (method_name, "ClaimProximity") == 0 ||
+ 		 g_strcmp0 (method_name, "ReleaseProximity") == 0)
+ 	        driver_type = DRIVER_TYPE_PROXIMITY;
++	else if (g_strcmp0 (method_name, "ClaimHinge") == 0 ||
++	         g_strcmp0 (method_name, "ReleaseHinge") == 0)
++	        driver_type = DRIVER_TYPE_HINGE;
+ 	else {
+ 		g_dbus_method_invocation_return_error (invocation,
+ 						       G_DBUS_ERROR,
+@@ -626,6 +688,15 @@
+ 	if (g_strcmp0 (property_name, "ProximityNear") == 0)
+ 		return g_variant_new_boolean (data->previous_prox_near);
+ 
++        if (g_strcmp0 (property_name, "HasHinge") == 0)
++                return g_variant_new_boolean (driver_type_exists (data, DRIVER_TYPE_HINGE));
++        if (g_strcmp0 (property_name, "HingeAngle") == 0)
++                return g_variant_new_double (data->hinge_readings_valid ? data->previous_hinge_angle : -1.0);
++        if (g_strcmp0 (property_name, "ScreenAngle") == 0)
++                return g_variant_new_double (data->hinge_readings_valid ? data->previous_screen_angle : -1.0);
++        if (g_strcmp0 (property_name, "KeyboardAngle") == 0)
++                return g_variant_new_double (data->hinge_readings_valid ? data->previous_keyboard_angle : -1.0);
++
+ 	return NULL;
+ }
+ 
+@@ -975,6 +1046,43 @@
+ 	maybe_notify_sensor_startup_finished (data, DRIVER_TYPE_PROXIMITY);
+ }
+ 
++static void
++hinge_changed_func (SensorDevice *sensor_device,
++                    gpointer      readings_data,
++                    gpointer      user_data)
++{
++        SensorData *data = user_data;
++        HingeReadings *readings = readings_data;
++        PropertiesMask changed = 0;
++
++        if (!data->hinge_readings_valid ||
++            data->previous_hinge_angle != readings->hinge_angle)
++                changed |= PROP_HINGE_ANGLE;
++
++        if (!data->hinge_readings_valid ||
++            data->previous_screen_angle != readings->screen_angle)
++                changed |= PROP_SCREEN_ANGLE;
++
++        if (!data->hinge_readings_valid ||
++            data->previous_keyboard_angle != readings->keyboard_angle)
++                changed |= PROP_KEYBOARD_ANGLE;
++
++        data->previous_hinge_angle = readings->hinge_angle;
++        data->previous_screen_angle = readings->screen_angle;
++        data->previous_keyboard_angle = readings->keyboard_angle;
++        data->hinge_readings_valid = TRUE;
++
++        g_debug ("Hinge readings: hinge=%lf screen=%lf keyboard=%lf radians",
++                 readings->hinge_angle,
++                 readings->screen_angle,
++                 readings->keyboard_angle);
++
++        if (changed != 0)
++                send_dbus_event (data, changed);
++
++        maybe_notify_sensor_startup_finished (data, DRIVER_TYPE_HINGE);
++}
++
+ static ReadingsUpdateFunc
+ driver_type_to_callback_func (DriverType type)
+ {
+@@ -987,6 +1095,8 @@
+ 		return compass_changed_func;
+ 	case DRIVER_TYPE_PROXIMITY:
+ 		return proximity_changed_func;
++        case DRIVER_TYPE_HINGE:
++                return hinge_changed_func;
+ 	default:
+ 		g_assert_not_reached ();
+ 	}
+@@ -1049,6 +1159,13 @@
+ 				DEVICE_FOR_TYPE(i) = NULL;
+ 				DRIVER_FOR_TYPE(i) = NULL;
+ 
++				if (i == DRIVER_TYPE_HINGE) {
++				        data->hinge_readings_valid = FALSE;
++				        data->previous_hinge_angle = -1.0;
++				        data->previous_screen_angle = -1.0;
++				        data->previous_keyboard_angle = -1.0;
++				}
++
+ 				g_clear_pointer (&data->clients[i], g_hash_table_unref);
+ 				data->clients[i] = create_clients_hash_table ();
+ 
+diff -ruN original/src/meson.build modified/src/meson.build
+--- original/src/meson.build	2026-03-02 11:19:51.000000000 -0800
++++ modified/src/meson.build	2026-12-08 21:00:15.000000000 -0800
+@@ -34,6 +34,7 @@
+   'drv-hwmon-light.c',
+   'drv-iio-buffer-light.c',
+   'drv-iio-buffer-compass.c',
++  'drv-iio-buffer-hinge.c',
+   'drv-iio-poll-proximity.c',
+   'drv-input-proximity.c',
+   'iio-buffer-utils.c',
+diff -ruN original/src/net.hadess.SensorProxy.xml modified/src/net.hadess.SensorProxy.xml
+--- original/src/net.hadess.SensorProxy.xml	2026-03-02 11:19:51.000000000 -0800
++++ modified/src/net.hadess.SensorProxy.xml	2026-12-08 21:32:24.000000000 -0800
+@@ -23,6 +23,37 @@
+     <property name="HasAccelerometer" type="b" access="read"/>
+ 
+     <!--
++        HasHinge:
++
++        Whether a supported hinge angle sensor is present on the system.
++    -->
++    <property name="HasHinge" type="b" access="read"/>
++
++    <!--
++        HingeAngle:
++
++        The reported hinge angle in radians. A value of -1.0 indicates
++        that no valid reading is available.
++    -->
++    <property name="HingeAngle" type="d" access="read"/>
++
++    <!--
++        ScreenAngle:
++
++        The reported screen angle in radians. A value of -1.0 indicates
++        that no valid reading is available.
++    -->
++    <property name="ScreenAngle" type="d" access="read"/>
++
++    <!--
++        KeyboardAngle:
++
++        The reported keyboard angle in radians. A value of -1.0 indicates
++        that no valid reading is available.
++    -->
++    <property name="KeyboardAngle" type="d" access="read"/>
++
++    <!--
+         AccelerometerOrientation:
+ 
+         The detected orientation of the tablet or laptop.
+@@ -217,6 +248,25 @@
+     -->
+     <method name="ReleaseProximity"/>
+ 
++    <!--
++        ClaimHinge:
++
++        To start receiving hinge angle updates, the application must call
++        this method. It can do so whether a hinge sensor is available or
++        not; updates will be sent when such a sensor appears.
++
++    -->
++    <method name="ClaimHinge"/>
++
++    <!--
++        ReleaseHinge:
++
++        This should be called as soon as hinge readings are no longer
++        required. This prevents the sensor proxy from polling the device,
++        reducing unnecessary wake-ups and battery usage.
++    -->
++    <method name="ReleaseHinge"/>
++
+   </interface>
+ 
+   <!--
+diff -ruN original/tests/integration-test.py modified/tests/integration-test.py
+--- original/tests/integration-test.py	2026-03-02 11:19:51.000000000 -0800
++++ modified/tests/integration-test.py	2026-12-08 21:50:13.000000000 -0800
+@@ -26,6 +26,7 @@
+ import tempfile
+ import psutil
+ import subprocess
++import struct
+ import unittest
+ import locale
+ import time
+@@ -596,6 +597,63 @@
+ 
+         self.stop_daemon()
+ 
++    def test_iio_buffer_hinge(self):
++        """iio buffer hinge"""
++        mock_dev_data = self.testbed.get_root_dir() + '/iio-dev-data.bin'
++        hinge = self.testbed.add_device('iio', 'iio-buffer-hinge2', None,
++            ['name', 'hinge',
++             'buffer/enable', '0',
++             'trigger/current_trigger', '',
++             'in_angl_scale', '0.017453293',
++             'in_angl0_label', 'hinge',
++             'in_angl1_label', 'screen',
++             'in_angl2_label', 'keyboard',
++             'scan_elements/in_angl0_en', '0',
++             'scan_elements/in_angl0_index', '0',
++             'scan_elements/in_angl0_type', 'le:s16/32>>0',
++             'scan_elements/in_angl1_en', '0',
++             'scan_elements/in_angl1_index', '1',
++             'scan_elements/in_angl1_type', 'le:s16/32>>0',
++             'scan_elements/in_angl2_en', '0',
++             'scan_elements/in_angl2_index', '2',
++             'scan_elements/in_angl2_type', 'le:s16/32>>0',
++             'scan_elements/in_timestamp_en', '1',
++             'scan_elements/in_timestamp_index', '3',
++             'scan_elements/in_timestamp_type', 'le:s64/64>>0'],
++            ['NAME', '"IIO Hinge Sensor"',
++             'DEVNAME', '/dev/iio-buffer-hinge-test',
++             'IIO_SENSOR_PROXY_TYPE', 'iio-buffer-hinge']
++        )
++        trigger = self.testbed.add_device('iio', 'trigger2', None,
++            ['name', 'hinge-dev2'],
++            []
++        )
++
++        data = struct.pack('<iii4xQ', 90, 115, 360, 0)
++        with open(mock_dev_data, 'wb') as mock_file:
++            mock_file.write(data)
++
++        self.start_daemon()
++
++        self.assertEqual(self.get_dbus_property('HasHinge'), True)
++        self.assertEqual(self.get_dbus_property('HingeAngle'), -1.0)
++        self.assertEqual(self.get_dbus_property('ScreenAngle'), -1.0)
++        self.assertEqual(self.get_dbus_property('KeyboardAngle'), -1.0)
++        self.assertEqual(self.read_sysfs_attr(hinge, 'buffer/enable'), b'0')
++
++        self.proxy.ClaimHinge()
++        time.sleep(1)
++
++        self.assertAlmostEqual(self.get_dbus_property('HingeAngle'), 90 * 0.017453293, delta=1e-6)
++        self.assertAlmostEqual(self.get_dbus_property('ScreenAngle'), 115 * 0.017453293, delta=1e-6)
++        self.assertAlmostEqual(self.get_dbus_property('KeyboardAngle'), 360 * 0.017453293, delta=1e-6)
++
++        self.proxy.ReleaseHinge()
++        self.assertEqual(self.read_sysfs_attr(hinge, 'buffer/enable'), b'0')
++
++        os.remove(mock_dev_data)
++        self.stop_daemon()
++
+     def test_driver_buffer_without_trigger(self):
+         '''buffer driver picking without trigger'''
+         top_srcdir = os.getenv('top_srcdir', '.')

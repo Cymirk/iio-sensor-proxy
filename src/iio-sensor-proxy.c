@@ -32,7 +32,7 @@
 #define SENSOR_PROXY_IFACE_NAME         SENSOR_PROXY_DBUS_NAME
 #define SENSOR_PROXY_COMPASS_IFACE_NAME SENSOR_PROXY_DBUS_NAME ".Compass"
 
-#define NUM_SENSOR_TYPES DRIVER_TYPE_PROXIMITY + 1
+#define NUM_SENSOR_TYPES DRIVER_TYPE_HINGE + 1
 
 typedef struct {
 	GMainLoop *loop;
@@ -65,6 +65,10 @@ typedef struct {
 
 	/* Proximity */
 	gboolean previous_prox_near;
+        gdouble previous_hinge_angle;
+        gdouble previous_screen_angle;
+        gdouble previous_keyboard_angle;
+        gboolean hinge_readings_valid;
 } SensorData;
 
 static const SensorDriver * const drivers[] = {
@@ -77,6 +81,7 @@ static const SensorDriver * const drivers[] = {
 	&fake_compass,
 	&fake_light,
 	&iio_buffer_compass,
+          &iio_buffer_hinge,
 	&iio_poll_proximity,
 	&input_proximity,
 #ifdef HAS_LIBSSC
@@ -101,6 +106,8 @@ driver_type_to_str (DriverType type)
 		return "compass";
 	case DRIVER_TYPE_PROXIMITY:
 		return "proximity";
+        case DRIVER_TYPE_HINGE:
+                return "hinge";
 	default:
 		g_assert_not_reached ();
 	}
@@ -163,8 +170,9 @@ find_sensors (GUdevClient *client,
 		if (driver_type_exists (data, DRIVER_TYPE_ACCEL) &&
 		    driver_type_exists (data, DRIVER_TYPE_LIGHT) &&
 		    driver_type_exists (data, DRIVER_TYPE_PROXIMITY) &&
-		    driver_type_exists (data, DRIVER_TYPE_COMPASS))
-			break;
+		    driver_type_exists (data, DRIVER_TYPE_COMPASS) &&
+		    driver_type_exists (data, DRIVER_TYPE_HINGE))
+		        break;
 	}
 
 	g_list_free_full (devices, g_object_unref);
@@ -198,6 +206,10 @@ typedef enum {
 	PROP_HAS_PROXIMITY              = 1 << 6,
 	PROP_PROXIMITY_NEAR             = 1 << 7,
 	PROP_ACCELEROMETER_TILT         = 1 << 8,
+        PROP_HAS_HINGE            = 1 << 9,
+        PROP_HINGE_ANGLE          = 1 << 10,
+        PROP_SCREEN_ANGLE         = 1 << 11,
+        PROP_KEYBOARD_ANGLE       = 1 << 12,
 } PropertiesMask;
 
 #define PROP_ALL (PROP_HAS_ACCELEROMETER | \
@@ -206,7 +218,11 @@ typedef enum {
                   PROP_LIGHT_LEVEL | \
                   PROP_HAS_PROXIMITY | \
 		  PROP_PROXIMITY_NEAR | \
-                  PROP_ACCELEROMETER_TILT)
+                  PROP_ACCELEROMETER_TILT | \
+                  PROP_HAS_HINGE | \
+                  PROP_HINGE_ANGLE | \
+                  PROP_SCREEN_ANGLE | \
+                  PROP_KEYBOARD_ANGLE)
 #define PROP_ALL_COMPASS (PROP_HAS_COMPASS | \
 			  PROP_COMPASS_HEADING)
 
@@ -227,6 +243,11 @@ mask_for_sensor_type (DriverType sensor_type)
 	case DRIVER_TYPE_PROXIMITY:
 		return PROP_HAS_PROXIMITY |
 			PROP_PROXIMITY_NEAR;
+        case DRIVER_TYPE_HINGE:
+                return PROP_HAS_HINGE |
+                        PROP_HINGE_ANGLE |
+                        PROP_SCREEN_ANGLE |
+                        PROP_KEYBOARD_ANGLE;
 	default:
 		g_assert_not_reached ();
 	}
@@ -324,7 +345,43 @@ send_dbus_event_for_client (SensorData     *data,
 				       g_variant_new_boolean (data->previous_prox_near));
 	}
 
-	props_changed = g_variant_new ("(s@a{sv}@as)", (mask & PROP_ALL) ? SENSOR_PROXY_IFACE_NAME : SENSOR_PROXY_COMPASS_IFACE_NAME,
+	        if (mask & PROP_HAS_HINGE) {
+                gboolean has_hinge;
+
+                has_hinge = driver_type_exists (data, DRIVER_TYPE_HINGE);
+                g_variant_builder_add (&props_builder, "{sv}", "HasHinge",
+                                       g_variant_new_boolean (has_hinge));
+
+                mask |= PROP_HINGE_ANGLE |
+                        PROP_SCREEN_ANGLE |
+                        PROP_KEYBOARD_ANGLE;
+
+                if (!has_hinge)
+                        data->hinge_readings_valid = FALSE;
+
+                if (!data->hinge_readings_valid) {
+                        data->previous_hinge_angle = -1.0;
+                        data->previous_screen_angle = -1.0;
+                        data->previous_keyboard_angle = -1.0;
+                }
+        }
+
+        if (mask & PROP_HINGE_ANGLE) {
+                g_variant_builder_add (&props_builder, "{sv}", "HingeAngle",
+                                       g_variant_new_double (data->previous_hinge_angle));
+        }
+
+        if (mask & PROP_SCREEN_ANGLE) {
+                g_variant_builder_add (&props_builder, "{sv}", "ScreenAngle",
+                                       g_variant_new_double (data->previous_screen_angle));
+        }
+
+        if (mask & PROP_KEYBOARD_ANGLE) {
+                g_variant_builder_add (&props_builder, "{sv}", "KeyboardAngle",
+                                       g_variant_new_double (data->previous_keyboard_angle));
+        }
+
+        props_changed = g_variant_new ("(s@a{sv}@as)", (mask & PROP_ALL) ? SENSOR_PROXY_IFACE_NAME : SENSOR_PROXY_COMPASS_IFACE_NAME,
 				       g_variant_builder_end (&props_builder),
 				       g_variant_new_strv (NULL, 0));
 
@@ -385,6 +442,8 @@ send_driver_changed_dbus_event (SensorData   *data,
 		send_dbus_event (data, PROP_HAS_PROXIMITY);
 	else if (driver_type == DRIVER_TYPE_COMPASS)
 		send_dbus_event (data, PROP_HAS_COMPASS);
+        else if (driver_type == DRIVER_TYPE_HINGE)
+                send_dbus_event (data, PROP_HAS_HINGE);
 	else
 		g_assert_not_reached ();
 }
@@ -577,6 +636,9 @@ handle_method_call (GDBusConnection       *connection,
 	else if (g_strcmp0 (method_name, "ClaimProximity") == 0 ||
 		 g_strcmp0 (method_name, "ReleaseProximity") == 0)
 	        driver_type = DRIVER_TYPE_PROXIMITY;
+	else if (g_strcmp0 (method_name, "ClaimHinge") == 0 ||
+	         g_strcmp0 (method_name, "ReleaseHinge") == 0)
+	        driver_type = DRIVER_TYPE_HINGE;
 	else {
 		g_dbus_method_invocation_return_error (invocation,
 						       G_DBUS_ERROR,
@@ -625,6 +687,15 @@ handle_get_property (GDBusConnection *connection,
 		return g_variant_new_boolean (driver_type_exists (data, DRIVER_TYPE_PROXIMITY));
 	if (g_strcmp0 (property_name, "ProximityNear") == 0)
 		return g_variant_new_boolean (data->previous_prox_near);
+
+        if (g_strcmp0 (property_name, "HasHinge") == 0)
+                return g_variant_new_boolean (driver_type_exists (data, DRIVER_TYPE_HINGE));
+        if (g_strcmp0 (property_name, "HingeAngle") == 0)
+                return g_variant_new_double (data->hinge_readings_valid ? data->previous_hinge_angle : -1.0);
+        if (g_strcmp0 (property_name, "ScreenAngle") == 0)
+                return g_variant_new_double (data->hinge_readings_valid ? data->previous_screen_angle : -1.0);
+        if (g_strcmp0 (property_name, "KeyboardAngle") == 0)
+                return g_variant_new_double (data->hinge_readings_valid ? data->previous_keyboard_angle : -1.0);
 
 	return NULL;
 }
@@ -975,6 +1046,43 @@ proximity_changed_func (SensorDevice *sensor_device,
 	maybe_notify_sensor_startup_finished (data, DRIVER_TYPE_PROXIMITY);
 }
 
+static void
+hinge_changed_func (SensorDevice *sensor_device,
+                    gpointer      readings_data,
+                    gpointer      user_data)
+{
+        SensorData *data = user_data;
+        HingeReadings *readings = readings_data;
+        PropertiesMask changed = 0;
+
+        if (!data->hinge_readings_valid ||
+            data->previous_hinge_angle != readings->hinge_angle)
+                changed |= PROP_HINGE_ANGLE;
+
+        if (!data->hinge_readings_valid ||
+            data->previous_screen_angle != readings->screen_angle)
+                changed |= PROP_SCREEN_ANGLE;
+
+        if (!data->hinge_readings_valid ||
+            data->previous_keyboard_angle != readings->keyboard_angle)
+                changed |= PROP_KEYBOARD_ANGLE;
+
+        data->previous_hinge_angle = readings->hinge_angle;
+        data->previous_screen_angle = readings->screen_angle;
+        data->previous_keyboard_angle = readings->keyboard_angle;
+        data->hinge_readings_valid = TRUE;
+
+        g_debug ("Hinge readings: hinge=%lf screen=%lf keyboard=%lf radians",
+                 readings->hinge_angle,
+                 readings->screen_angle,
+                 readings->keyboard_angle);
+
+        if (changed != 0)
+                send_dbus_event (data, changed);
+
+        maybe_notify_sensor_startup_finished (data, DRIVER_TYPE_HINGE);
+}
+
 static ReadingsUpdateFunc
 driver_type_to_callback_func (DriverType type)
 {
@@ -987,6 +1095,8 @@ driver_type_to_callback_func (DriverType type)
 		return compass_changed_func;
 	case DRIVER_TYPE_PROXIMITY:
 		return proximity_changed_func;
+        case DRIVER_TYPE_HINGE:
+                return hinge_changed_func;
 	default:
 		g_assert_not_reached ();
 	}
@@ -1048,6 +1158,13 @@ sensor_changes (GUdevClient *client,
 				driver_close (DEVICE_FOR_TYPE(i));
 				DEVICE_FOR_TYPE(i) = NULL;
 				DRIVER_FOR_TYPE(i) = NULL;
+
+				if (i == DRIVER_TYPE_HINGE) {
+				        data->hinge_readings_valid = FALSE;
+				        data->previous_hinge_angle = -1.0;
+				        data->previous_screen_angle = -1.0;
+				        data->previous_keyboard_angle = -1.0;
+				}
 
 				g_clear_pointer (&data->clients[i], g_hash_table_unref);
 				data->clients[i] = create_clients_hash_table ();
